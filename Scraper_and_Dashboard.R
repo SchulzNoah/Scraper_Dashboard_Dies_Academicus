@@ -99,8 +99,6 @@ missing_names <- unique_names %>%
 
 # -------------------- Geschlechtsklassifikation über genderize.io --------------------
 # Die kostenlose genderize.io-API erlaubt nur 100 Namen pro Tag (max. 10 Namen pro Anfrage).
-# Bei Überschreitung antwortet sie mit HTTP 429 und die Namen blieben bisher stillschweigend
-# "Unbekannt". Daher:
 #   1. Ergebnisse werden lokal gecacht (gender_cache.csv) -> jeder Name wird nur einmal abgefragt
 #   2. Rate-Limit-Header werden ausgewertet, bei erschöpftem Kontingent wird sauber abgebrochen
 #   3. Optionaler API-Key über die Umgebungsvariable GENDERIZE_API_KEY (höheres Limit)
