@@ -97,24 +97,95 @@ missing_names <- unique_names %>%
   filter(is.na(gender_ssa)) %>%
   pull(firstname)
 
-# Funktion für API-Abfrage über genderize.io
-get_gender_api <- function(names_vec) {
+# -------------------- Geschlechtsklassifikation über genderize.io --------------------
+# Die kostenlose genderize.io-API erlaubt nur 100 Namen pro Tag (max. 10 Namen pro Anfrage).
+# Bei Überschreitung antwortet sie mit HTTP 429 und die Namen blieben bisher stillschweigend
+# "Unbekannt". Daher:
+#   1. Ergebnisse werden lokal gecacht (gender_cache.csv) -> jeder Name wird nur einmal abgefragt
+#   2. Rate-Limit-Header werden ausgewertet, bei erschöpftem Kontingent wird sauber abgebrochen
+#   3. Optionaler API-Key über die Umgebungsvariable GENDERIZE_API_KEY (höheres Limit)
+#   4. Namen werden korrekt URL-kodiert (Umlaute, Akzente, Bindestriche)
+gender_cache_file <- "gender_cache.csv"
+
+read_gender_cache <- function(path) {
   leer <- tibble(name = character(), gender_api = character())
-  if (length(names_vec) == 0) return(leer)
-
-  # API-Abfrage in 10er-Bündeln
-  res_all <- map_dfr(split(names_vec, ceiling(seq_along(names_vec) / 10)), function(batch) {
-    url <- paste0("https://api.genderize.io?name[]=", paste(batch, collapse = "&name[]="))
-    res <- tryCatch(jsonlite::fromJSON(url), error = function(e) return(NULL))
-    if (is.null(res) || !is.data.frame(res)) return(tibble())
-    as_tibble(res) %>% select(name, gender_api = gender)
-  })
-
-  if (nrow(res_all) == 0) return(leer)
-  res_all
+  if (!file.exists(path)) return(leer)
+  tryCatch(
+    read_csv(path, col_types = cols(name = col_character(), gender_api = col_character())),
+    error = function(e) leer
+  )
 }
 
-# API-Abfrage
+get_gender_api <- function(names_vec,
+                           cache_file = gender_cache_file,
+                           api_key = Sys.getenv("GENDERIZE_API_KEY"),
+                           batch_size = 10) {
+  names_vec <- unique(na.omit(names_vec))
+  cache <- read_gender_cache(cache_file)
+
+  # Nur Namen abfragen, die noch nicht im Cache sind
+  to_query <- setdiff(names_vec, cache$name)
+
+  if (length(to_query) > 0) {
+    batches <- split(to_query, ceiling(seq_along(to_query) / batch_size))
+    new_results <- list()
+
+    for (batch in batches) {
+      query <- setNames(as.list(batch), rep("name[]", length(batch)))
+      if (nzchar(api_key)) query$apikey <- api_key
+
+      resp <- tryCatch(
+        httr::GET("https://api.genderize.io", query = query, httr::timeout(15)),
+        error = function(e) { message("genderize.io nicht erreichbar: ", conditionMessage(e)); NULL }
+      )
+      if (is.null(resp)) break
+
+      status <- httr::status_code(resp)
+      if (status == 429) {
+        reset <- suppressWarnings(as.integer(httr::headers(resp)[["x-rate-limit-reset"]]))
+        message("genderize.io: Tageslimit erreicht",
+                if (!is.na(reset)) paste0(" (Reset in ca. ", round(reset / 3600, 1), " h)") else "",
+                ". ", length(to_query) - sum(map_int(new_results, nrow)),
+                " Namen bleiben vorerst unklassifiziert und werden beim nächsten Lauf abgefragt.")
+        break
+      }
+      if (status != 200) {
+        message("genderize.io: HTTP ", status, " - Batch übersprungen.")
+        next
+      }
+
+      parsed <- tryCatch(
+        jsonlite::fromJSON(httr::content(resp, as = "text", encoding = "UTF-8")),
+        error = function(e) NULL
+      )
+      if (is.data.frame(parsed) && nrow(parsed) > 0) {
+        new_results[[length(new_results) + 1]] <- tibble(
+          name       = as.character(parsed$name),
+          gender_api = as.character(parsed$gender)
+        )
+      }
+
+      # Verbleibendes Kontingent prüfen, bevor die nächste Anfrage geschickt wird
+      remaining <- suppressWarnings(as.integer(httr::headers(resp)[["x-rate-limit-remaining"]]))
+      if (!is.na(remaining) && remaining <= 0) {
+        message("genderize.io: Kontingent aufgebraucht - weitere Namen beim nächsten Lauf.")
+        break
+      }
+      Sys.sleep(0.2)
+    }
+
+    # Neue Ergebnisse (auch "null"-Antworten = Name unbekannt) im Cache sichern
+    if (length(new_results) > 0) {
+      cache <- bind_rows(cache, bind_rows(new_results)) %>% distinct(name, .keep_all = TRUE)
+      tryCatch(write_csv(cache, cache_file),
+               error = function(e) message("Gender-Cache konnte nicht geschrieben werden: ", conditionMessage(e)))
+    }
+  }
+
+  cache %>% filter(name %in% names_vec)
+}
+
+# API-Abfrage (nur für Namen ohne SSA-Treffer)
 gender_api_results <- get_gender_api(missing_names)
 
 # Manuelle Kodierung von zwei Namen, die nicht zugeordnet werden konnten
@@ -128,10 +199,13 @@ champs_final <- champs %>%
   left_join(gender_local, by = c("firstname" = "name")) %>%
   left_join(gender_api_results, by = c("firstname" = "name")) %>%
   left_join(manual_corrections, by = c("firstname" = "name")) %>%
-  mutate(Geschlecht = case_when(
-    gender_ssa == "female" | gender_api == "female" | gender_manual == "female" ~ "Weiblich",
-    gender_ssa == "male"   | gender_api == "male"   | gender_manual == "male"   ~ "Männlich",
-    TRUE ~ "Unbekannt")) %>%
+  # Priorität: manuelle Korrektur > SSA-Daten > genderize.io
+  mutate(
+    gender_final = coalesce(gender_manual, gender_ssa, gender_api),
+    Geschlecht = case_when(
+      gender_final == "female" ~ "Weiblich",
+      gender_final == "male"   ~ "Männlich",
+      TRUE ~ "Unbekannt")) %>%
   select(Name, Fakultät, Abschluss, Jahr, Geschlecht)
 
 
@@ -197,6 +271,20 @@ ui <- fluidPage(
         border: 1px solid black;
       }
 
+      /* Goldener Pokal oben rechts */
+      .header-right { display: flex; align-items: center; gap: 20px; }
+      .trophy {
+        font-size: 64px;
+        line-height: 1;
+        background: linear-gradient(135deg, #FFF6A8 0%, #FFD700 30%, #D4AF37 55%, #B8860B 80%, #FFE066 100%);
+        -webkit-background-clip: text;
+        background-clip: text;
+        -webkit-text-fill-color: transparent;
+        filter: drop-shadow(0 3px 4px rgba(184, 134, 11, 0.45));
+        transition: transform 0.3s ease;
+      }
+      .trophy:hover { transform: rotate(-8deg) scale(1.08); }
+
       .section-title { font-size: 1.4rem; font-weight: 500; margin-bottom: 15px; color: #2c3e50; }
 
       .author-box { position: fixed; bottom: 20px; left: 20px; background: rgba(255,255,255,0.9); padding: 15px; border-radius: 10px; border: 1px solid black; z-index: 1000; }
@@ -210,9 +298,12 @@ ui <- fluidPage(
         div(class = "sub-title",
             paste0("Eine Analyse der Gewinner des Dies Academicus von ", first_year, "-", latest_year))
       ),
-      div(class = "uni-logo-box",
-          tags$img(src = "https://upload.wikimedia.org/wikipedia/commons/8/86/Uni-duisburg-essen-logo-2022.jpg",
-                   height = "70px")
+      div(class = "header-right",
+          div(class = "uni-logo-box",
+              tags$img(src = "https://upload.wikimedia.org/wikipedia/commons/8/86/Uni-duisburg-essen-logo-2022.jpg",
+                       height = "70px")
+          ),
+          icon("trophy", class = "trophy", title = "Dies Academicus")
       )
   ),
 
@@ -302,7 +393,8 @@ server <- function(input, output, session) {
     p <- ggplot(data, aes(x = factor(.data[[x_var_name]]), fill = .data[[fill_var]])) +
       geom_bar(position = "stack") +
       scale_fill_manual(values = c("Bachelor" = "#004B93", "Master" = "#009EE3", "Promotion" = "#FFCC00",
-                                   "Weiblich" = "#E69F00", "Männlich" = "#56B4E9")) +
+                                   "Weiblich" = "#E69F00", "Männlich" = "#56B4E9",
+                                   "Unbekannt" = "#B0B0B0")) +
       theme_minimal() +
       labs(y = "Häufigkeit", x = if (x_var_name == "Jahr") "Jahr" else if (x_var_name == "Abschluss") "Abschluss" else "Fakultät", fill = fill_var) +
       theme(plot.title = element_blank())
